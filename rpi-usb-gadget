@@ -17,6 +17,16 @@ NM_IFACE="${USB_GADGET_IFACE:-usb0}"
 CLIENT_NAME='USB Gadget (client)'
 SHARED_NAME='USB Gadget (shared)'
 SERVICE="rpi-usb-gadget-ics.service"
+GADGET_SERVICE="rpi-usb-gadget.service"
+
+# Composite gadget: one function per host family, each with its own netdev.
+# NM_IFACE is a bridge over both, so the Pi keeps a single interface.
+GADGET_DIR=/sys/kernel/config/usb_gadget/rpi-usb-gadget
+RNDIS_PORT=usbrndis0
+ECM_PORT=usbecm0
+RNDIS_PORT_NAME='USB Gadget (RNDIS port)'
+ECM_PORT_NAME='USB Gadget (ECM port)'
+UDC_WAIT=10
 
 SHARED_ADDR="10.12.194.1/28"
 # NetworkManager gives up on a slower lease and drops the client profile, and
@@ -102,19 +112,113 @@ cfg_remove_overlay() {
     return $rc
 }
 
-# Enable or disable the ICS watcher ($1 = enable|disable), starting or stopping
+# Enable or disable unit $2 ($1 = enable|disable), starting or stopping
 # it right away when systemd is running (it is not in a chroot, e.g. while
 # building an image). The unit is ordered after NetworkManager.service, so while
 # NetworkManager is not running (e.g. held back by a first-boot unit ordered
 # before network-pre.target) a blocking job would wait for it: don't wait then.
 svc_now() {
     have_systemctl || { [ "$1" = disable ]; return; }
+    unit="$2"
     set -- "$1"
     if [ -d /run/systemd/system ]; then
         set -- "$@" --now
         nm_running || set -- "$@" --no-block
     fi
-    systemctl "$@" "$SERVICE"
+    systemctl "$@" "$unit"
+}
+
+##########################
+##### Gadget (configfs) ##
+##########################
+
+first_udc() { set -- /sys/class/udc/*; [ -e "$1" ] && basename "$1"; }
+
+gadget_down() {
+    g="$GADGET_DIR"
+    [ -d "$g" ] || return 0
+    printf '\n' > "$g/UDC" 2>/dev/null || true
+    rm -f "$g/os_desc/c.1" "$g/configs/c.1/rndis.usb0" "$g/configs/c.2/ecm.usb0"
+    rmdir "$g/configs/c.1/strings/0x409" "$g/configs/c.2/strings/0x409" \
+          "$g/configs/c.1" "$g/configs/c.2" \
+          "$g/functions/rndis.usb0" "$g/functions/ecm.usb0" \
+          "$g/strings/0x409" "$g" 2>/dev/null || true
+}
+
+gadget_up() {
+    g="$GADGET_DIR"
+
+    # A g_ether left over from an older package version holds the UDC
+    modprobe -r g_ether 2>/dev/null || true
+    modprobe libcomposite 2>/dev/null || true
+    [ -d /sys/kernel/config/usb_gadget ] || \
+        mount -t configfs none /sys/kernel/config 2>/dev/null || true
+
+    # dwc2 may still be probing this early in boot
+    n=0
+    until udc=$(first_udc); do
+        n=$((n + 1))
+        if [ "$n" -gt "$UDC_WAIT" ]; then
+            printf 'No USB device controller found; is the dwc2 overlay active?\n' >&2
+            return 1
+        fi
+        sleep 1
+    done
+
+    gadget_down
+    mkdir -p "$g/strings/0x409" "$g/functions/rndis.usb0" "$g/functions/ecm.usb0" \
+             "$g/configs/c.1/strings/0x409" "$g/configs/c.2/strings/0x409" || return 1
+
+    serial=$(awk '/^Serial/{print $3; exit}' /proc/cpuinfo)
+
+    # bcdDevice is 0x0200 because Windows caches "no OS descriptors" per
+    # VID/PID/revision, and g_ether shipped as 0x0100.
+    printf '0x2E8A\n' > "$g/idVendor"
+    printf '0x0013\n' > "$g/idProduct"
+    printf '0x0200\n' > "$g/bcdDevice"
+    printf '0x0200\n' > "$g/bcdUSB"
+    printf '0xEF\n'   > "$g/bDeviceClass"
+    printf '0x02\n'   > "$g/bDeviceSubClass"
+    printf '0x01\n'   > "$g/bDeviceProtocol"
+    printf 'Raspberry Pi Ltd.\n'       > "$g/strings/0x409/manufacturer"
+    printf 'Raspberry Pi USB Gadget\n' > "$g/strings/0x409/product"
+    printf '%s\n' "$serial"            > "$g/strings/0x409/serialnumber"
+
+    printf 'usbrndis%%d\n' > "$g/functions/rndis.usb0/ifname"
+    printf 'usbecm%%d\n'   > "$g/functions/ecm.usb0/ifname"
+
+    # Microsoft OS descriptors: Windows binds its in-box RNDIS 6 driver
+    # with no INF. The RNDIS interface class is left alone on purpose;
+    # Linux hosts skip a leading RNDIS configuration only for that class.
+    printf '1\n'       > "$g/os_desc/use"
+    printf '0xcd\n'    > "$g/os_desc/b_vendor_code"
+    printf 'MSFT100\n' > "$g/os_desc/qw_sign"
+    printf 'RNDIS\n'   > "$g/functions/rndis.usb0/os_desc/interface.rndis/compatible_id"
+    printf '5162001\n' > "$g/functions/rndis.usb0/os_desc/interface.rndis/sub_compatible_id"
+
+    # Same layout as g_ether: Windows takes configuration 1, Linux and
+    # macOS take configuration 2.
+    printf 'RNDIS\n'   > "$g/configs/c.1/strings/0x409/configuration"
+    printf 'CDC ECM\n' > "$g/configs/c.2/strings/0x409/configuration"
+    ln -s "$g/functions/rndis.usb0" "$g/configs/c.1/" || return 1
+    ln -s "$g/functions/ecm.usb0"   "$g/configs/c.2/" || return 1
+    ln -s "$g/configs/c.1" "$g/os_desc/" || return 1
+
+    if ! printf '%s\n' "$udc" > "$g/UDC"; then
+        printf 'Could not bind the gadget to %s\n' "$udc" >&2
+        return 1
+    fi
+}
+
+# Not from a chroot: its /sys is the build host's.
+gadget_restart() {
+    have_systemctl || { gadget_up; return; }
+    [ -d /run/systemd/system ] || return 0
+    if nm_running; then
+        systemctl restart "$GADGET_SERVICE"
+    else
+        systemctl restart --no-block "$GADGET_SERVICE"
+    fi
 }
 
 svc_status() {
@@ -151,21 +255,27 @@ nm_delete_profile() {
     done
 }
 
-# Write profile $1 as a keyfile with the remaining arguments as properties,
-# replacing any keyfile with that id and keeping its UUID. The profiles are
-# always written as files, whether or not NetworkManager is running: it reads
-# them when it starts, and nm_reload makes a running one reread them.
+# Write profile $1, of type $2 on interface $3, as a keyfile with the remaining
+# arguments as properties, replacing any keyfile with that id and keeping its
+# UUID. The profiles are always written as files, whether or not NetworkManager
+# is running: it reads them when it starts, and nm_reload makes a running one
+# reread them.
 nm_write_profile() {
-    name="$1"; shift
+    name="$1"; p_type="$2"; p_iface="$3"; shift 3
     first=$(nm_files_by_name "$name" | head -n 1)
     if [ -n "$first" ]; then
-        uuid=$(sed -n 's/^uuid=//p' "$first" | head -n 1)
-        [ -n "$uuid" ] && set -- connection.uuid "$uuid" "$@"
+        # A g_ether-era profile is ethernet; its bridge replacement gets a
+        # new UUID.
+        case "$(sed -n 's/^type=//p' "$first" | head -n 1)" in
+            "$p_type"|"802-3-$p_type")
+                uuid=$(sed -n 's/^uuid=//p' "$first" | head -n 1)
+                [ -n "$uuid" ] && set -- connection.uuid "$uuid" "$@" ;;
+        esac
     fi
     mkdir -p "$NM_CONN_DIR" || return 1
     # NetworkManager ignores dotfiles, so the temporary file is never loaded
     tmp=$(mktemp "$NM_CONN_DIR/.rpi-usb-gadget.XXXXXX") || return 1
-    if ! nmcli --offline connection add type ethernet ifname "$NM_IFACE" \
+    if ! nmcli --offline connection add type "$p_type" ifname "$p_iface" \
             con-name "$name" "$@" > "$tmp"; then
         rm -f "$tmp"
         return 1
@@ -178,9 +288,11 @@ nm_write_profile() {
 
 nm_ensure_client() {
     # DHCP client (for ICS); IPv6 link-local only; prefer routes via DHCP
-    nm_write_profile "$CLIENT_NAME" \
+    nm_write_profile "$CLIENT_NAME" bridge "$NM_IFACE" \
         connection.autoconnect no \
         connection.autoconnect-priority 100 \
+        connection.autoconnect-slaves 1 \
+        bridge.stp no \
         ipv4.method auto \
         ipv4.may-fail yes \
         ipv4.route-metric "$CLIENT_ROUTE_METRIC" \
@@ -190,18 +302,52 @@ nm_ensure_client() {
 
 nm_ensure_shared() {
     # Pi serves DHCP+NAT on 10.12.194.0/28; IPv6 link-local only; do autoconnect
-    nm_write_profile "$SHARED_NAME" \
+    nm_write_profile "$SHARED_NAME" bridge "$NM_IFACE" \
         connection.autoconnect yes \
         connection.autoconnect-priority 10 \
+        connection.autoconnect-slaves 1 \
+        bridge.stp no \
         ipv4.method shared \
         ipv4.addresses "$SHARED_ADDR" \
         ipv6.method link-local
 }
 
+nm_ensure_port() {
+    nm_write_profile "$2" ethernet "$1" \
+        connection.autoconnect yes \
+        connection.master "$NM_IFACE" \
+        connection.slave-type bridge
+}
+
+# True once the profiles are the bridge kind (false after an upgrade
+# from the g_ether layout, or before the first "on")
+nm_profiles_current() {
+    f=$(nm_files_by_name "$SHARED_NAME" | head -n 1)
+    [ -n "$f" ] && grep -qx 'type=bridge' "$f" || return 1
+    [ -n "$(nm_files_by_name "$RNDIS_PORT_NAME")" ] && \
+    [ -n "$(nm_files_by_name "$ECM_PORT_NAME")" ]
+}
+
+nm_setup() {
+    nm_dnsmasq_setup || fail "could not write $DNSMASQ_SNIPPET"
+    nm_ensure_client || fail "could not set up the '$CLIENT_NAME' profile"
+    nm_ensure_shared || fail "could not set up the '$SHARED_NAME' profile"
+    nm_ensure_port "$RNDIS_PORT" "$RNDIS_PORT_NAME" || fail "could not set up the '$RNDIS_PORT_NAME' profile"
+    nm_ensure_port "$ECM_PORT" "$ECM_PORT_NAME" || fail "could not set up the '$ECM_PORT_NAME' profile"
+    nm_reload || fail "could not make NetworkManager reread the profiles"
+    if nm_running; then
+        # udev marks gadget netdevs unmanaged; the conf.d drop-in only
+        # covers devices that appear after NetworkManager read it
+        nmcli device set "$RNDIS_PORT" managed yes >/dev/null 2>&1 || true
+        nmcli device set "$ECM_PORT" managed yes >/dev/null 2>&1 || true
+    fi
+}
+
 nm_remove_profiles() {
-    nm_delete_profile "$CLIENT_NAME"
-    nm_delete_profile "$SHARED_NAME"
-    [ -z "$(nm_files_by_name "$CLIENT_NAME")$(nm_files_by_name "$SHARED_NAME")" ]
+    for p in "$CLIENT_NAME" "$SHARED_NAME" "$RNDIS_PORT_NAME" "$ECM_PORT_NAME"; do
+        nm_delete_profile "$p"
+        [ -z "$(nm_files_by_name "$p")" ] || return 1
+    done
 }
 
 # Make a running NetworkManager reread the keyfiles (one that is not running
@@ -249,7 +395,12 @@ nm_status() {
   ip4=$(nmcli -g IP4.ADDRESS device show "$NM_IFACE" 2>/dev/null | head -n1)
   gw=$(nmcli -g IP4.GATEWAY device show "$NM_IFACE" 2>/dev/null)
 
+  host=none
+  [ "$(cat "/sys/class/net/$RNDIS_PORT/carrier" 2>/dev/null)" = 1 ] && host='RNDIS (Windows)'
+  [ "$(cat "/sys/class/net/$ECM_PORT/carrier" 2>/dev/null)" = 1 ] && host='CDC-ECM (Linux/macOS)'
+
   printf "  iface:        %s\n" "$NM_IFACE"
+  printf "  host link:    %s\n" "$host"
   printf "  link:         %s\n" "${st:--}"
   printf "  active prof:  %s\n" "${active:--}"
   printf "  IPv4:         %s\n" "${ip4:--}"
@@ -284,6 +435,22 @@ case "$1" in
         if [ -f "$MODS_CONF" ]; then
             TURN_ON=false
         fi
+        ;;
+    start)
+        # Boot-time entry point for rpi-usb-gadget.service
+        gadget_up || exit 1
+        if have_nmcli && ! nm_profiles_current; then
+            nm_setup
+            if nm_running; then
+                nm_up "$SHARED_NAME"
+            fi
+        fi
+        [ "$FAILED" = false ] || exit 1
+        exit 0
+        ;;
+    stop)
+        gadget_down
+        exit 0
         ;;
     status)
         if [ -f "$MODS_CONF" ]; then
@@ -356,7 +523,7 @@ if [ "$TURN_ON" = false ]; then
     printf 'Turning \033[31moff\033[0m USB Gadget mode\n'
 
     # stop ICS watcher first
-    svc_now disable || fail "could not disable $SERVICE"
+    svc_now disable "$SERVICE" || fail "could not disable $SERVICE"
 
     # stop NM bits first
     if nm_running; then
@@ -368,6 +535,8 @@ if [ "$TURN_ON" = false ]; then
     nm_dnsmasq_remove || fail "could not remove $DNSMASQ_SNIPPET"
 
     # kernel gadget off
+    svc_now disable "$GADGET_SERVICE" || fail "could not disable $GADGET_SERVICE"
+    have_systemctl || gadget_down
     rm -f "$MODS_CONF" || fail "could not remove $MODS_CONF"
     cfg_remove_overlay || fail "could not remove the dwc2 overlay from $CFG_FW or $CFG_LEGACY"
     # UDC stays bound until reboot
@@ -379,32 +548,30 @@ else
     check_supported || exit 1
 
     printf 'Turning \033[32mon\033[0m USB Gadget mode\n'
-    printf "g_ether\n" > "$MODS_CONF" || fail "could not write $MODS_CONF"
-    modprobe g_ether 2>/dev/null || true
+    printf "libcomposite\n" > "$MODS_CONF" || fail "could not write $MODS_CONF"
     if ! cfg_has_overlay; then
         # add the overlay once, under an [all] filter
         cfg_append_overlay "$CFG_FW" 2>/dev/null || cfg_append_overlay "$CFG_LEGACY" \
             || fail "could not add the dwc2 overlay to $CFG_FW"
     fi
+    if have_systemctl; then
+        systemctl enable "$GADGET_SERVICE" >/dev/null 2>&1 || fail "could not enable $GADGET_SERVICE"
+    fi
+
+    # Profiles first: the gadget service writes them too when it finds none.
+    if have_nmcli; then
+        nm_setup
+    fi
+
     # config.txt may already carry the overlay from a run that was never rebooted
-    if ! overlay_active; then
+    if overlay_active; then
+        gadget_restart || fail "could not start $GADGET_SERVICE"
+    else
         NEED_REBOOT=true
     fi
 
-    # NetworkManager: dnsmasq + client profile + shared profile
     if have_nmcli; then
-        nm_dnsmasq_setup || fail "could not write $DNSMASQ_SNIPPET"
-        nm_ensure_client || fail "could not set up the '$CLIENT_NAME' profile"
-        nm_ensure_shared || fail "could not set up the '$SHARED_NAME' profile"
-
-        nm_reload || fail "could not make NetworkManager reread the profiles"
         if nm_running; then
-            # Make sure NetworkManager manages the gadget iface now. This is
-            # runtime state only: on later boots the ICS watcher's explicit
-            # activation request is what overrides NetworkManager's udev rule
-            # that leaves gadget devices unmanaged.
-            nmcli device set "$NM_IFACE" managed yes >/dev/null 2>&1 || true
-
             # Start in shared mode; ICS-watch flips to client if it finds an ICS gateway
             nm_down "$CLIENT_NAME"
             nm_up   "$SHARED_NAME"
@@ -413,7 +580,7 @@ else
         fi
 
         # start ICS watcher so it can auto-switch client/shared
-        svc_now enable || fail "could not enable $SERVICE"
+        svc_now enable "$SERVICE" || fail "could not enable $SERVICE"
     else
         fail "NetworkManager (nmcli) not found; cannot configure the gadget interface"
     fi
