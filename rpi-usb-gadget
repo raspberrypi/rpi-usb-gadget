@@ -47,7 +47,7 @@ DNSMASQ_SNIPPET="$DNSMASQ_DIR/90-rpi-usb-gadget-lease.conf"
 NM_CONN_DIR=/etc/NetworkManager/system-connections
 
 # A list of supported devices (for informational purposes)
-SUPPORTED_DEVICES="$(printf '%s\n' 'Raspberry Pi Zero' 'Raspberry Pi Zero W' 'Raspberry Pi Zero 2 W' 'Raspberry Pi 3 Model A+' 'Raspberry Pi 4 Model B' 'Raspberry Pi 5 Model B' 'Raspberry Pi 500' 'Raspberry Pi Compute Module 0' 'Raspberry Pi Compute Module 5')"
+SUPPORTED_DEVICES="$(printf '%s\n' 'Raspberry Pi Zero' 'Raspberry Pi Zero W' 'Raspberry Pi Zero 2 W' 'Raspberry Pi 3 Model A Plus' 'Raspberry Pi 4 Model B' 'Raspberry Pi 5 Model B' 'Raspberry Pi 500' 'Raspberry Pi Compute Module 0' 'Raspberry Pi Compute Module 5')"
 
 # Set by fail(); the script exits non-zero if any step failed.
 FAILED=false
@@ -502,7 +502,7 @@ check_supported() {
         | sed -E 's/[[:space:]]+Rev[[:space:]].*$//' \
         | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')
 
-    # Check if the cleaned base model is exactly in the list or matches a prefix
+    # Check if the cleaned base model is exactly in the list
     if printf '%s\n' "$SUPPORTED_DEVICES" | grep -Fxq "$base_model"; then
         return 0
     fi
