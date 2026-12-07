@@ -254,6 +254,10 @@ nm_status() {
 # Main script logic starts here #
 #################################
 
+usage() {
+    printf "Usage: rpi-usb-gadget [on|off|toggle|status|help] [-f|--force]\n"
+}
+
 TURN_ON=true
 FORCE=false
 case "$1" in
@@ -274,12 +278,12 @@ case "$1" in
         svc_status
         exit 0
         ;;
-    help|"")
-        printf "Usage: rpi-usb-gadget [on|off|toggle|status|help]\n"
-        exit 1
+    help)
+        usage
+        exit 0
         ;;
     *)
-        printf "Usage: rpi-usb-gadget [on|off|toggle|status|help]\n"
+        usage >&2
         exit 1
         ;;
 esac
