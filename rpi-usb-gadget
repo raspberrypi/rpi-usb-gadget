@@ -307,20 +307,26 @@ check_supported() {
     printf '\033[33mYour device model (raw): %s\033[0m\n' "$model"
     printf '\033[33mDetected model (cleaned): %s\033[0m\n' "$base_model"
 
-    if [ "$FORCE" = false ]; then
-        while true; do
-            printf 'Do you want to continue? (y/n): '
-            read -r ans
-            case "$ans" in
-                y|Y) return 0 ;;
-                n|N) return 1 ;;
-                *)   printf 'Please answer y or n.\n' ;;
-            esac
-        done
-    else
+    if [ "$FORCE" = true ]; then
         printf '\033[33mForce flag detected; proceeding despite unsupported device.\033[0m\n'
         return 0
     fi
+
+    # Never prompt without a terminal (e.g. called from a boot-time service)
+    if ! [ -t 0 ]; then
+        printf '\033[31mUnsupported device and no terminal to confirm on; pass --force to proceed anyway.\033[0m\n' >&2
+        return 1
+    fi
+
+    while true; do
+        printf 'Do you want to continue? (y/n): '
+        read -r ans || { printf '\n'; return 1; }
+        case "$ans" in
+            y|Y) return 0 ;;
+            n|N) return 1 ;;
+            *)   printf 'Please answer y or n.\n' ;;
+        esac
+    done
 }
 
 NEED_REBOOT=false
