@@ -29,6 +29,7 @@ static const guint  LOOP_MS             = 4000; // main loop tick
 static const gint64 CLIENT_PROBE_MARGIN = 5;    // seconds beyond the profile's DHCP timeout before we give up on CLIENT
 static const gint64 CLIENT_DHCP_DEFAULT = 45;   // NetworkManager's own DHCP timeout, used when the profile sets none (0)
 static const gint64 BACKOFF_AFTER_FAIL  = 15;   // seconds to wait in SHARED after a failed CLIENT try
+static const guint  BACKOFF_MAX_SHIFT   = 3;    // doubling per consecutive failure, up to 15 << 3 = 120 s
 static const gint64 MINDWELL            = 2;    // anti-flap
 static const gint64 GW_LOSS_GRACE       = 10;   // how long to tolerate a dead gateway in CLIENT
 
@@ -40,6 +41,7 @@ static NMClient     *g_client   = NULL;
 static gint64 last_switch       = 0;
 static gint64 client_deadline   = 0;  // 0 = not probing; otherwise time when CLIENT must have lease/gw
 static gint64 backoff_until     = 0;  // 0 = no backoff; otherwise do not try CLIENT before this time
+static guint  client_fails      = 0;  // consecutive failed CLIENT tries; reset when CLIENT works
 static gint64 last_gw_ok        = 0;  // last time we saw a working gateway in CLIENT mode
 
 // --- helpers -----------------------------------------------------------------
@@ -294,6 +296,16 @@ static gint64 client_probe_window(void) {
     return (t > 0 ? t : CLIENT_DHCP_DEFAULT) + CLIENT_PROBE_MARGIN;
 }
 
+// A CLIENT try failed: do not try again before a backoff that doubles with each
+// consecutive failure, so a host that answers ARP but never DHCP is retried ever
+// more rarely. Returns the backoff, in seconds.
+static gint64 start_backoff(gint64 now) {
+    gint64 b = BACKOFF_AFTER_FAIL << (client_fails < BACKOFF_MAX_SHIFT ? client_fails : BACKOFF_MAX_SHIFT);
+    client_fails++;
+    backoff_until = now + b;
+    return b;
+}
+
 static void maybe_switch(const char *target) {
     NMDevice *dev = get_device();
     if (!dev) {
@@ -349,6 +361,12 @@ static gboolean periodic_check(gpointer user_data) {
     // No profile yet: start by trying SHARED once (then logic below handles fallback/backoff)
     if (!name || *name == '\0') {
         if (!is_transitioning(dev)) {
+            if (client_deadline != 0) {
+                // a CLIENT try was in progress and its profile is gone: that is a failure too
+                const gint64 backoff = start_backoff(now_s());
+                log_msg(FALSE, "CLIENT dropped; back to SHARED, backoff %lds", (long)backoff);
+                client_deadline = 0;
+            }
             log_msg(FALSE, "No active profile; bringing up SHARED");
             if (up(SHARED_ID)) {
                 last_switch = now_s();
@@ -381,9 +399,9 @@ static gboolean periodic_check(gpointer user_data) {
                 log_msg(FALSE, "CLIENT waiting: addrs=%s gw=%s (deadline %lds)",
                         joined ? joined : "(…)", gw ? gw : "(none)", (long)left);
             } else {
+                const gint64 backoff = start_backoff(now);
                 log_msg(FALSE, "CLIENT failed (APIPA/no GW); back to SHARED, backoff %lds",
-                        (long)BACKOFF_AFTER_FAIL);
-                backoff_until = now + BACKOFF_AFTER_FAIL;
+                        (long)backoff);
                 client_deadline = 0;
                 maybe_switch(SHARED_ID);
             }
@@ -396,6 +414,7 @@ static gboolean periodic_check(gpointer user_data) {
         // We have non-APIPA and a GW configured — validate that the GW actually answers ARP.
         if (arping(gw)) {
             last_gw_ok = now;
+            client_fails = 0;
             client_deadline = 0;
             gchar *joined = g_strjoinv(",", (gchar **)addrs->pdata);
             log_msg(FALSE, "CLIENT OK: addrs=%s gw=%s", joined ? joined : "(…)", gw);
@@ -416,9 +435,9 @@ static gboolean periodic_check(gpointer user_data) {
                     gw, (long)left, joined ? joined : "(…)");
             g_free(joined);
         } else {
+            const gint64 backoff = start_backoff(now);
             log_msg(FALSE, "CLIENT: GW %s lost for >=%lds; back to SHARED (backoff %lds)",
-                    gw, (long)GW_LOSS_GRACE, (long)BACKOFF_AFTER_FAIL);
-            backoff_until = now + BACKOFF_AFTER_FAIL;
+                    gw, (long)GW_LOSS_GRACE, (long)backoff);
             client_deadline = 0;
             maybe_switch(SHARED_ID);
         }
