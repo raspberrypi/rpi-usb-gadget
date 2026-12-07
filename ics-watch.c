@@ -260,6 +260,20 @@ static void ip4_config(NMDevice *dev, GPtrArray **addrs_out, const char **gw_out
     if (gw) *gw_out = gw;
 }
 
+// Comma-separated addresses for logging. g_strjoinv() would need a
+// NULL-terminated array, which a GPtrArray's pdata is not.
+static gchar *join_addrs(const GPtrArray *addrs) {
+    GString *s = g_string_new(NULL);
+    for (guint i = 0; i < addrs->len; i++) {
+        if (i)
+            g_string_append_c(s, ',');
+        g_string_append(s, g_ptr_array_index((GPtrArray *)addrs, i));
+    }
+    if (s->len == 0)
+        g_string_assign(s, "(none)");
+    return g_string_free(s, FALSE);
+}
+
 static gboolean has_non_apipa(GPtrArray *addrs) {
     for (guint i = 0; i < addrs->len; i++) {
         const char *s = addrs->pdata[i];
@@ -504,10 +518,10 @@ static gboolean periodic_check(gpointer user_data) {
             if (client_deadline == 0)
                 client_deadline = now + client_probe_window();
             const gint64 left = client_deadline - now;
-            gchar *joined = g_strjoinv(",", (gchar **)addrs->pdata);
+            gchar *joined = join_addrs(addrs);
             if (left > 0) {
                 log_msg(FALSE, "CLIENT waiting: addrs=%s gw=%s (deadline %lds)",
-                        joined ? joined : "(…)", gw ? gw : "(none)", (long)left);
+                        joined, gw ? gw : "(none)", (long)left);
             } else {
                 const gint64 backoff = start_backoff(now);
                 log_msg(FALSE, "CLIENT failed (APIPA/no GW); back to SHARED, backoff %lds",
@@ -526,8 +540,8 @@ static gboolean periodic_check(gpointer user_data) {
             last_gw_ok = now;
             client_fails = 0;
             client_deadline = 0;
-            gchar *joined = g_strjoinv(",", (gchar **)addrs->pdata);
-            log_msg(FALSE, "CLIENT OK: addrs=%s gw=%s", joined ? joined : "(…)", gw);
+            gchar *joined = join_addrs(addrs);
+            log_msg(FALSE, "CLIENT OK: addrs=%s gw=%s", joined, gw);
             g_free(joined);
             g_ptr_array_free(addrs, TRUE);
             return G_SOURCE_CONTINUE;
@@ -540,9 +554,9 @@ static gboolean periodic_check(gpointer user_data) {
         const gint64 left = (since_ok < GW_LOSS_GRACE) ? (GW_LOSS_GRACE - since_ok) : 0;
 
         if (left > 0) {
-            gchar *joined = g_strjoinv(",", (gchar **)addrs->pdata);
+            gchar *joined = join_addrs(addrs);
             log_msg(FALSE, "CLIENT: GW %s not responding; grace %lds left (addrs=%s)",
-                    gw, (long)left, joined ? joined : "(…)");
+                    gw, (long)left, joined);
             g_free(joined);
         } else {
             const gint64 backoff = start_backoff(now);
@@ -558,8 +572,8 @@ static gboolean periodic_check(gpointer user_data) {
     
     if (g_strcmp0(name, SHARED_ID) == 0) {
         // SHARED: stay put unless backoff expired AND ICS GW looks present -> try CLIENT once
-        gchar *joined = g_strjoinv(",", (gchar **)addrs->pdata);
-        log_msg(FALSE, "SHARED: addrs=%s", joined ? joined : "(…)"); g_free(joined);
+        gchar *joined = join_addrs(addrs);
+        log_msg(FALSE, "SHARED: addrs=%s", joined); g_free(joined);
 
         if (now_s() >= backoff_until && ics_gw_is_reachable(sweep_tick++ % SWEEP_EVERY == 0)) {
             log_msg(FALSE, "SHARED: ICS GW responded; trying CLIENT");
