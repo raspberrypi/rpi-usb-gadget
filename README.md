@@ -12,7 +12,7 @@ It’s designed for headless setups and for places where Wi-Fi isn’t available
 * **Auto client/shared switching (NetworkManager):**
   We install two NM profiles on the gadget interface (default `usb0`) and run a small watcher service:
 
-  * **USB Gadget (client):** Pi is a **DHCP client** of the host (used when host Internet Connection Sharing is detected; typical host gateways: `192.168.137.1`, `192.168.2.1`, `10.42.0.1`).
+  * **USB Gadget (client):** Pi is a **DHCP client** of the host (used when host Internet Connection Sharing is detected; typical host gateways: `192.168.137.1`, `192.168.2.1`, `10.42.N.1`).
   * **USB Gadget (shared):** Pi provides **DHCP + NAT** to the host at `10.12.194.1/28`.
 
   The watcher automatically flips between these modes based on whether an ICS gateway is reachable.
@@ -45,7 +45,7 @@ This package creates **two NetworkManager profiles** on the Pi’s USB gadget in
 * **CLIENT mode** – the Pi is a DHCP **client** of the host.
 
   * Used when an Internet Connection Sharing (ICS) **gateway is detected on the host**.
-  * Typical host ICS gateways: **192.168.137.1** (Windows), **192.168.2.1** (macOS), **10.42.0.1** (Linux).
+  * Typical host ICS gateways: **192.168.137.1** (Windows), **192.168.2.1** (macOS), **10.42.0.1** (Linux; further NetworkManager shared links, 10.42.N.1, are probed too).
   * The Pi receives its IP and default route **from the host**. No NAT on the Pi.
 
 * **SHARED mode** – the Pi **serves** DHCP/NAT to the host (via NM “shared”).

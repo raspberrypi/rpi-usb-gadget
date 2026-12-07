@@ -19,8 +19,7 @@ Depends:
   ${shlibs:Depends},
   ${misc:Depends},
   systemd,
-  network-manager,
-  iputils-arping
+  network-manager
 Recommends:
   avahi-daemon,
   iputils-ping
