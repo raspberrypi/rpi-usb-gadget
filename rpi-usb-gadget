@@ -31,9 +31,11 @@ CFG_LEGACY=/boot/config.txt
 OVERLAY_LINE='dtoverlay=dwc2,dr_mode=peripheral'
 DNSMASQ_DIR=/etc/NetworkManager/dnsmasq-shared.d
 DNSMASQ_SNIPPET="$DNSMASQ_DIR/90-rpi-usb-gadget-lease.conf"
+NM_CONN_DIR=/etc/NetworkManager/system-connections
 
 # A list of supported devices (for informational purposes)
 SUPPORTED_DEVICES="$(printf '%s\n' 'Raspberry Pi Zero' 'Raspberry Pi Zero W' 'Raspberry Pi Zero 2 W' 'Raspberry Pi 3 Model A+' 'Raspberry Pi 4 Model B' 'Raspberry Pi 5 Model B' 'Raspberry Pi 500' 'Raspberry Pi Compute Module 0' 'Raspberry Pi Compute Module 5')"
+
 
 #################################
 ##### Systemd service setup #####
@@ -94,100 +96,90 @@ svc_status() {
 
 have_nmcli() { command -v nmcli >/dev/null 2>&1; }
 
+# NetworkManager may be installed but not running yet (early in boot, or in
+# a chroot); only talk to it when it is.
+nm_running() {
+    have_nmcli && [ "$(nmcli -t -f RUNNING general 2>/dev/null)" = running ]
+}
+
 nm_down() { nmcli -w "$NM_WAIT_DOWN" con down "$1" >/dev/null 2>&1 || true; }
 nm_up()   { nmcli -w "$NM_WAIT_UP"   con up   "$1" >/dev/null 2>&1 || true; }
 
-# Return the first UUID whose connection.id == $1
-nm_first_uuid_by_name() {
-    nmcli -t -f NAME,UUID connection show 2>/dev/null \
-      | awk -F: -v n="$1" '$1==n { print $2; exit }'
+# Keyfiles in $NM_CONN_DIR whose connection id is $1, one path per line
+nm_files_by_name() {
+    grep -lxF "id=$1" "$NM_CONN_DIR"/*.nmconnection 2>/dev/null
 }
 
-# Delete ALL connections with connection.id == $1
-nm_delete_all_by_name() {
-    nmcli -t -f NAME,UUID connection show 2>/dev/null \
-      | awk -F: -v n="$1" '$1==n { print $2 }' \
-      | while IFS= read -r u; do
-            [ -n "$u" ] && nmcli connection delete uuid "$u" >/dev/null 2>&1 || true
-        done
+# Remove every keyfile whose connection id is $1
+nm_delete_profile() {
+    nm_files_by_name "$1" | while IFS= read -r f; do
+        rm -f "$f"
+    done
+}
+
+# Write profile $1 as a keyfile with the remaining arguments as properties,
+# replacing any keyfile with that id and keeping its UUID. The profiles are
+# always written as files, whether or not NetworkManager is running: it reads
+# them when it starts, and nm_reload makes a running one reread them.
+nm_write_profile() {
+    name="$1"; shift
+    first=$(nm_files_by_name "$name" | head -n 1)
+    if [ -n "$first" ]; then
+        uuid=$(sed -n 's/^uuid=//p' "$first" | head -n 1)
+        [ -n "$uuid" ] && set -- connection.uuid "$uuid" "$@"
+    fi
+    mkdir -p "$NM_CONN_DIR" || return 1
+    # NetworkManager ignores dotfiles, so the temporary file is never loaded
+    tmp=$(mktemp "$NM_CONN_DIR/.rpi-usb-gadget.XXXXXX") || return 1
+    if ! nmcli --offline connection add type ethernet ifname "$NM_IFACE" \
+            con-name "$name" "$@" > "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    # NetworkManager ignores a keyfile that is not mode 0600
+    chmod 0600 "$tmp" || { rm -f "$tmp"; return 1; }
+    nm_delete_profile "$name"
+    mv -f "$tmp" "$NM_CONN_DIR/$name.nmconnection"
 }
 
 nm_ensure_client() {
-    # Ensure exactly one "client" profile with desired settings
-    uuid=$(nm_first_uuid_by_name "$CLIENT_NAME")
-
-    # DHCP client (for ICS); IPv6 disabled; short timeout; prefer routes via DHCP
-    if [ -z "$uuid" ]; then
-        nm_delete_all_by_name "$CLIENT_NAME"  # paranoia cleanup
-        nmcli connection add type ethernet ifname "$NM_IFACE" con-name "$CLIENT_NAME" \
-            connection.autoconnect no \
-            connection.autoconnect-priority 100 \
-            ipv4.method auto \
-            ipv4.may-fail yes \
-            ipv4.route-metric "$CLIENT_ROUTE_METRIC" \
-            ipv4.dhcp-timeout "$CLIENT_DHCP_TIMEOUT" \
-            ipv6.method link-local >/dev/null 2>&1 || true
-    else
-        # modify by UUID so we don't hit the "multiple connections with same name" warning
-        nmcli connection modify uuid "$uuid" \
-            connection.type ethernet \
-            connection.interface-name "$NM_IFACE" \
-            connection.autoconnect no \
-            connection.autoconnect-priority 100 \
-            ipv4.method auto \
-            ipv4.may-fail yes \
-            ipv4.route-metric "$CLIENT_ROUTE_METRIC" \
-            ipv4.dhcp-timeout "$CLIENT_DHCP_TIMEOUT" \
-            ipv6.method link-local >/dev/null 2>&1 || true
-
-        # remove any other duplicates that might exist
-        nmcli -t -f NAME,UUID connection show 2>/dev/null \
-          | awk -F: -v n="$CLIENT_NAME" '$1==n { print $2 }' \
-          | tail -n +2 | while IFS= read -r du; do
-                [ -n "$du" ] && nmcli connection delete uuid "$du" >/dev/null 2>&1 || true
-            done
-    fi
+    # DHCP client (for ICS); IPv6 link-local only; prefer routes via DHCP
+    nm_write_profile "$CLIENT_NAME" \
+        connection.autoconnect no \
+        connection.autoconnect-priority 100 \
+        ipv4.method auto \
+        ipv4.may-fail yes \
+        ipv4.route-metric "$CLIENT_ROUTE_METRIC" \
+        ipv4.dhcp-timeout "$CLIENT_DHCP_TIMEOUT" \
+        ipv6.method link-local
 }
 
 nm_ensure_shared() {
-    uuid=$(nm_first_uuid_by_name "$SHARED_NAME")
-
-    # Pi serves DHCP+NAT on 10.12.194.0/28; IPv6 disabled; do autoconnect
-    if [ -z "$uuid" ]; then
-        nm_delete_all_by_name "$SHARED_NAME"
-        nmcli connection add type ethernet ifname "$NM_IFACE" con-name "$SHARED_NAME" \
-            connection.autoconnect yes \
-            connection.autoconnect-priority 10 \
-            ipv4.method shared \
-            ipv4.addresses "$SHARED_ADDR" \
-            ipv6.method link-local >/dev/null 2>&1 || true
-    else
-        nmcli connection modify uuid "$uuid" \
-            connection.type ethernet \
-            connection.interface-name "$NM_IFACE" \
-            connection.autoconnect yes \
-            connection.autoconnect-priority 10 \
-            ipv4.method shared \
-            ipv4.addresses "$SHARED_ADDR" \
-            ipv6.method link-local >/dev/null 2>&1 || true
-
-        nmcli -t -f NAME,UUID connection show 2>/dev/null \
-          | awk -F: -v n="$SHARED_NAME" '$1==n { print $2 }' \
-          | tail -n +2 | while IFS= read -r du; do
-                [ -n "$du" ] && nmcli connection delete uuid "$du" >/dev/null 2>&1 || true
-            done
-    fi
+    # Pi serves DHCP+NAT on 10.12.194.0/28; IPv6 link-local only; do autoconnect
+    nm_write_profile "$SHARED_NAME" \
+        connection.autoconnect yes \
+        connection.autoconnect-priority 10 \
+        ipv4.method shared \
+        ipv4.addresses "$SHARED_ADDR" \
+        ipv6.method link-local
 }
 
 nm_remove_profiles() {
-    nm_delete_all_by_name "$CLIENT_NAME"
-    nm_delete_all_by_name "$SHARED_NAME"
-    nmcli connection reload >/dev/null 2>&1 || true
+    nm_delete_profile "$CLIENT_NAME"
+    nm_delete_profile "$SHARED_NAME"
+    [ -z "$(nm_files_by_name "$CLIENT_NAME")$(nm_files_by_name "$SHARED_NAME")" ]
+}
+
+# Make a running NetworkManager reread the keyfiles (one that is not running
+# yet reads them when it starts)
+nm_reload() {
+    if nm_running; then
+        nmcli connection reload >/dev/null 2>&1 || true
+    fi
 }
 
 nm_dnsmasq_setup() {
     mkdir -p "$DNSMASQ_DIR" && chmod 0755 "$DNSMASQ_DIR"
-    : "${DNSMASQ_SNIPPET:=$DNSMASQ_DIR/90-rpi-usb-gadget-lease.conf}"
 
     cat >"$DNSMASQ_SNIPPET" <<'EOF'
 # Autogenerated by rpi-usb-gadget – safe to delete
@@ -199,28 +191,19 @@ dhcp-option=51,120
 # suppresses dnsmasq’s DHCP chatter in logs
 quiet-dhcp
 EOF
-
-    # If shared is currently active, bounce it so the new dnsmasq picks this up
-    if nmcli -t -f NAME con show --active | grep -F -q -e "^$SHARED_NAME$"; then
-        nm_down "$SHARED_NAME"
-        nm_up   "$SHARED_NAME"
-    fi
 }
 
 nm_dnsmasq_remove() {
     rm -f "$DNSMASQ_SNIPPET" || true
-    
-    # Bounce only if the shared profile is active
-    if nmcli -t -f NAME con show --active | grep -F -q -e "^$SHARED_NAME$"; then
-        nm_down "$SHARED_NAME"
-        nm_up   "$SHARED_NAME"
-    fi
 }
 
 nm_status() {
   printf ':: NetworkManager:\n'
   if ! have_nmcli; then
     printf '  (nmcli not found)\n'; return
+  fi
+  if ! nm_running; then
+    printf '  (NetworkManager not running)\n'; return
   fi
 
   # Pull details for the gadget iface
@@ -332,12 +315,13 @@ if [ "$TURN_ON" = false ]; then
     svc_disable_now
 
     # stop NM bits first
-    if have_nmcli; then
+    if nm_running; then
         nm_down "$SHARED_NAME"
         nm_down "$CLIENT_NAME"
-        nm_remove_profiles
-        nm_dnsmasq_remove
     fi
+    nm_remove_profiles
+    nm_reload
+    nm_dnsmasq_remove
 
     # kernel gadget off
     rm -f "$MODS_CONF"
@@ -370,14 +354,21 @@ else
         nm_dnsmasq_setup
         nm_ensure_client
         nm_ensure_shared
-        nmcli connection reload >/dev/null 2>&1 || true
 
-        # Make sure NetworkManager actually manages the gadget iface
-        nmcli device set "$NM_IFACE" managed yes >/dev/null 2>&1 || true
+        nm_reload
+        if nm_running; then
+            # Make sure NetworkManager manages the gadget iface now. This is
+            # runtime state only: on later boots the ICS watcher's explicit
+            # activation request is what overrides NetworkManager's udev rule
+            # that leaves gadget devices unmanaged.
+            nmcli device set "$NM_IFACE" managed yes >/dev/null 2>&1 || true
 
-        # Try client first; ICS-watch will flip to shared if no DHCP/gateway
-        nm_down "$CLIENT_NAME"
-        nm_up   "$SHARED_NAME"
+            # Start in shared mode; ICS-watch flips to client if it finds an ICS gateway
+            nm_down "$CLIENT_NAME"
+            nm_up   "$SHARED_NAME"
+        else
+            printf 'NetworkManager is not running; profiles written for its next start.\n'
+        fi
 
         # start ICS watcher so it can auto-switch client/shared
         svc_enable_now
