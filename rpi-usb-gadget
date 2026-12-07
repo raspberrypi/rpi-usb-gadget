@@ -51,6 +51,14 @@ cfg_has_overlay() {
     grep -q "^${OVERLAY_LINE}\$" "$CFG_LEGACY" 2>/dev/null
 }
 
+# config.txt is on a FAT partition: FAT has no journal, and a power cut
+# shortly after a rename (sed -i) can leave the file's directory entry
+# pointing at freed clusters. Only a sync of the whole filesystem after the
+# write closes that window; an fsync of the file before the rename does not.
+sync_boot() {
+    sync -f "$1" 2>/dev/null || sync
+}
+
 # Append the dwc2 overlay line so that it actually takes effect.
 # A bare append is wrong in two ways: if config.txt has no trailing
 # newline the line is glued onto the previous one (e.g. onto a
@@ -70,6 +78,17 @@ cfg_append_overlay() {
         printf '\n[all]\n' >> "$f"
     fi
     printf '%s\n' "$OVERLAY_LINE" >> "$f"
+    sync_boot "$f"
+}
+
+# Delete the overlay line, rewriting only the files that carry it
+# (sed -i replaces the file by rename even when nothing matches).
+cfg_remove_overlay() {
+    for f in "$CFG_FW" "$CFG_LEGACY"; do
+        [ -f "$f" ] || continue
+        grep -q "^${OVERLAY_LINE}\$" "$f" || continue
+        sed -i "\|^$OVERLAY_LINE\$|d" "$f" && sync_boot "$f"
+    done
 }
 
 svc_enable_now() {
@@ -325,8 +344,7 @@ if [ "$TURN_ON" = false ]; then
 
     # kernel gadget off
     rm -f "$MODS_CONF"
-    sed -i "\|^$OVERLAY_LINE\$|d" "$CFG_FW" 2>/dev/null || true
-    sed -i "\|^$OVERLAY_LINE\$|d" "$CFG_LEGACY" 2>/dev/null || true
+    cfg_remove_overlay
     # UDC stays bound until reboot
     if overlay_active; then
         NEED_REBOOT=true
@@ -339,9 +357,7 @@ else
     printf "g_ether\n" > "$MODS_CONF"
     modprobe g_ether 2>/dev/null || true
     if ! cfg_has_overlay; then
-        # ensure overlay present once, under an [all] filter
-        sed -i "\|^$OVERLAY_LINE\$|d" "$CFG_FW" 2>/dev/null || true
-        sed -i "\|^$OVERLAY_LINE\$|d" "$CFG_LEGACY" 2>/dev/null || true
+        # add the overlay once, under an [all] filter
         cfg_append_overlay "$CFG_FW" 2>/dev/null || cfg_append_overlay "$CFG_LEGACY"
     fi
     # config.txt may already carry the overlay from a run that was never rebooted

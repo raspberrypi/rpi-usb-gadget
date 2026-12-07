@@ -28,8 +28,11 @@ case "$1" in
     # Best-effort: remove the overlay line we added
     for cfg in /boot/firmware/config.txt /boot/config.txt; do
       [ -f "$cfg" ] || continue
-      # delete an exact match of the line we add
+      # delete an exact match of the line we add; sed -i renames the file,
+      # so only rewrite it when needed and sync the FAT boot partition after
+      grep -q '^dtoverlay=dwc2,dr_mode=peripheral$' "$cfg" || continue
       sed -i '\@^dtoverlay=dwc2,dr_mode=peripheral$@d' "$cfg" || true
+      sync -f "$cfg" 2>/dev/null || sync
     done
 
     # Udev: reload rules so our RUN+ no longer fires
