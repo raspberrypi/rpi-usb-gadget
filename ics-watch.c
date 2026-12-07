@@ -26,7 +26,8 @@ static const size_t ICS_GWS_N = 3;
 
 // Tunables (seconds/ms)
 static const guint  LOOP_MS             = 4000; // main loop tick
-static const gint64 CLIENT_PROBE_WINDOW = 15;   // seconds we allow DHCP to succeed after switching to CLIENT
+static const gint64 CLIENT_PROBE_MARGIN = 5;    // seconds beyond the profile's DHCP timeout before we give up on CLIENT
+static const gint64 CLIENT_DHCP_DEFAULT = 45;   // NetworkManager's own DHCP timeout, used when the profile sets none (0)
 static const gint64 BACKOFF_AFTER_FAIL  = 15;   // seconds to wait in SHARED after a failed CLIENT try
 static const gint64 MINDWELL            = 2;    // anti-flap
 static const gint64 GW_LOSS_GRACE       = 10;   // how long to tolerate a dead gateway in CLIENT
@@ -282,6 +283,17 @@ static gboolean ics_gw_is_reachable(void) {
     return FALSE;
 }
 
+// How long a CLIENT try may take: the client profile's own DHCP timeout (set by
+// rpi-usb-gadget) plus a margin for NetworkManager to start its DHCP client.
+// The deadline starts after the profile is activated, so the margin only has
+// to cover that start-up.
+static gint64 client_probe_window(void) {
+    NMConnection *c = conn_by_id(CLIENT_ID);
+    NMSettingIPConfig *ip4 = c ? nm_connection_get_setting_ip4_config(c) : NULL;
+    gint64 t = ip4 ? nm_setting_ip_config_get_dhcp_timeout(ip4) : 0;
+    return (t > 0 ? t : CLIENT_DHCP_DEFAULT) + CLIENT_PROBE_MARGIN;
+}
+
 static void maybe_switch(const char *target) {
     NMDevice *dev = get_device();
     if (!dev) {
@@ -307,9 +319,10 @@ static void maybe_switch(const char *target) {
         last_switch = now_s();
         if (up(target)) {
             if (g_strcmp0(target, CLIENT_ID) == 0) {
-                client_deadline = now_s() + CLIENT_PROBE_WINDOW;
+                const gint64 window = client_probe_window();
+                client_deadline = now_s() + window;
                 last_gw_ok = 0; // <- reset; we haven't proved the GW yet
-                log_msg(TRUE, "Trying DHCP client mode (deadline in %lds)", (long)CLIENT_PROBE_WINDOW);
+                log_msg(TRUE, "Trying DHCP client mode (deadline in %lds)", (long)window);
             } else {
                 client_deadline = 0;
                 log_msg(TRUE, "Switched to shared mode");
@@ -361,7 +374,7 @@ static gboolean periodic_check(gpointer user_data) {
         // If we don't even have a non-APIPA or a default GW yet, keep probing until deadline expires.
         if (!ok_ip || !gw) {
             if (client_deadline == 0)
-                client_deadline = now + CLIENT_PROBE_WINDOW;
+                client_deadline = now + client_probe_window();
             const gint64 left = client_deadline - now;
             gchar *joined = g_strjoinv(",", (gchar **)addrs->pdata);
             if (left > 0) {
