@@ -8,6 +8,17 @@
 #include <string.h>
 #include <stdbool.h>
 #include <time.h>
+#include <errno.h>
+#include <poll.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <net/if.h>
+#include <net/if_arp.h>
+#include <netinet/in.h>
+#include <netinet/if_ether.h>
+#include <linux/if_packet.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 
 #include <glib.h>
 #include <glib/gprintf.h>
@@ -20,9 +31,15 @@ static const char *IFACE = "usb0";
 static const char *CLIENT_ID = "USB Gadget (client)";
 static const char *SHARED_ID = "USB Gadget (shared)";
 
-// Win/mac/linux ICS gateway defaults
-static const char *ICS_GWS[] = { "192.168.137.1", "192.168.2.1", "10.42.0.1" };
-static const size_t ICS_GWS_N = 3;
+// ICS gateway addresses: Windows and macOS defaults, then every address
+// NetworkManager hands out for a "shared" connection on a Linux host. NM
+// gives its first shared link 10.42.0.1/24 and each further one the next
+// free 10.42.N.1/24, so a host with several shared links (or one whose
+// 10.42.0.0/24 is taken) serves the gadget from 10.42.1.1 or higher.
+#define ICS_GW_WINDOWS 0xC0A88901u // 192.168.137.1
+#define ICS_GW_MACOS   0xC0A80201u // 192.168.2.1
+#define ICS_GW_NM(n)   ((10u << 24) | (42u << 16) | ((n) << 8) | 1u) // 10.42.n.1
+#define ICS_GW_NM_N    256
 
 // Tunables (seconds/ms)
 static const guint  LOOP_MS             = 4000; // main loop tick
@@ -32,6 +49,8 @@ static const gint64 BACKOFF_AFTER_FAIL  = 15;   // seconds to wait in SHARED aft
 static const guint  BACKOFF_MAX_SHIFT   = 3;    // doubling per consecutive failure, up to 15 << 3 = 120 s
 static const gint64 MINDWELL            = 2;    // anti-flap
 static const gint64 GW_LOSS_GRACE       = 10;   // how long to tolerate a dead gateway in CLIENT
+static const int    ARP_WAIT_MS         = 250;  // how long to wait for an ARP reply
+static const guint  SWEEP_EVERY         = 8;    // SHARED probes between sweeps of every 10.42.N.1
 
 static gboolean     g_debug     = FALSE;
 static GMainLoop    *g_loop     = NULL;
@@ -43,6 +62,7 @@ static gint64 client_deadline   = 0;  // 0 = not probing; otherwise time when CL
 static gint64 backoff_until     = 0;  // 0 = no backoff; otherwise do not try CLIENT before this time
 static guint  client_fails      = 0;  // consecutive failed CLIENT tries; reset when CLIENT works
 static gint64 last_gw_ok        = 0;  // last time we saw a working gateway in CLIENT mode
+static guint  sweep_tick        = 0;  // SHARED probes since CLIENT; the first one sweeps every 10.42.N.1
 
 // --- helpers -----------------------------------------------------------------
 
@@ -250,39 +270,128 @@ static gboolean has_non_apipa(GPtrArray *addrs) {
     return FALSE;
 }
 
-// check if is gateway reachable via ARP
-static gboolean arping(const char *gw) {
-    gchar *arp = g_find_program_in_path("arping");
-    if (!arp) {
-        log_msg(FALSE, "arping not found in PATH");
+// Broadcast an ARP request on IFACE for each of the n targets (network byte
+// order) at once, then wait up to ARP_WAIT_MS for a reply from any of them.
+// Returns TRUE if one answered and writes its address to *who.
+static gboolean arp_probe(const in_addr_t *targets, size_t n, in_addr_t *who) {
+    gboolean found = FALSE;
+    int fd = socket(AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC, htons(ETH_P_ARP));
+    if (fd < 0) {
+        log_msg(FALSE, "ARP socket: %s", g_strerror(errno));
         return FALSE;
     }
 
-    gchar *argv1[] = { arp, "-q", "-c", "1", "-w", "1",
-                        "-I", (gchar*)IFACE, (gchar*)gw, NULL };
-    GError *err = NULL;
-    gint status = 0;
-    gboolean ok = FALSE;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    g_strlcpy(ifr.ifr_name, IFACE, sizeof(ifr.ifr_name));
+    if (ioctl(fd, SIOCGIFINDEX, &ifr) != 0) {
+        log_msg(FALSE, "ARP: cannot get %s index: %s", IFACE, g_strerror(errno));
+        goto out;
+    }
+    int ifindex = ifr.ifr_ifindex;
+    if (ioctl(fd, SIOCGIFHWADDR, &ifr) != 0) {
+        log_msg(FALSE, "ARP: cannot get %s MAC: %s", IFACE, g_strerror(errno));
+        goto out;
+    }
+    unsigned char mac[ETH_ALEN];
+    memcpy(mac, ifr.ifr_hwaddr.sa_data, ETH_ALEN);   // ifr_hwaddr and ifr_addr share storage
 
-    if (g_spawn_sync(NULL, argv1, NULL,
-                     G_SPAWN_STDOUT_TO_DEV_NULL |
-                     G_SPAWN_STDERR_TO_DEV_NULL,
-                     NULL, NULL, NULL, NULL, &status, &err)) {
-        ok = g_spawn_check_wait_status(status, NULL);
-    } else {
-        log_msg(FALSE, "arping spawn failed: %s", err ? err->message : "unknown");
-        g_clear_error(&err);
+    // Our own address as sender; 0.0.0.0 (an RFC 5227 probe) if we have none yet
+    in_addr_t self = 0;
+    ifr.ifr_addr.sa_family = AF_INET;
+    if (ioctl(fd, SIOCGIFADDR, &ifr) == 0)
+        self = ((struct sockaddr_in *)&ifr.ifr_addr)->sin_addr.s_addr;
+
+    struct sockaddr_ll sll;
+    memset(&sll, 0, sizeof(sll));
+    sll.sll_family   = AF_PACKET;
+    sll.sll_protocol = htons(ETH_P_ARP);
+    sll.sll_ifindex  = ifindex;
+    if (bind(fd, (struct sockaddr *)&sll, sizeof(sll)) != 0) {
+        log_msg(FALSE, "ARP bind: %s", g_strerror(errno));
+        goto out;
+    }
+    sll.sll_halen = ETH_ALEN;                        // send to the broadcast address
+    memset(sll.sll_addr, 0xff, ETH_ALEN);
+
+    struct ether_arp req;
+    memset(&req, 0, sizeof(req));
+    req.arp_hrd = htons(ARPHRD_ETHER);
+    req.arp_pro = htons(ETH_P_IP);
+    req.arp_hln = ETH_ALEN;
+    req.arp_pln = 4;
+    req.arp_op  = htons(ARPOP_REQUEST);
+    memcpy(req.arp_sha, mac, ETH_ALEN);
+    memcpy(req.arp_spa, &self, 4);
+
+    for (size_t i = 0; i < n; i++) {
+        if (targets[i] == self)
+            continue;                                // no need to ask for our own address
+        memcpy(req.arp_tpa, &targets[i], 4);
+        // a dropped request just means that target is not asked this round
+        (void)sendto(fd, &req, sizeof(req), 0, (struct sockaddr *)&sll, sizeof(sll));
     }
 
-    g_free(arp);
-    return ok;
+    gint64 deadline = g_get_monotonic_time() + (gint64)ARP_WAIT_MS * 1000;
+    for (;;) {
+        gint64 left_ms = (deadline - g_get_monotonic_time()) / 1000;
+        if (left_ms <= 0)
+            break;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int r = poll(&pfd, 1, (int)left_ms);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            break;
+
+        struct ether_arp rep;
+        ssize_t len = recv(fd, &rep, sizeof(rep), 0);
+        if (len < (ssize_t)sizeof(rep) || ntohs(rep.arp_op) != ARPOP_REPLY)
+            continue;
+        in_addr_t spa;
+        memcpy(&spa, rep.arp_spa, 4);
+        for (size_t i = 0; i < n; i++) {
+            if (spa == targets[i]) {
+                if (who)
+                    *who = spa;
+                found = TRUE;
+                goto out;
+            }
+        }
+    }
+
+out:
+    close(fd);
+    return found;
 }
 
-static gboolean ics_gw_is_reachable(void) {
-    for (size_t i = 0; i < ICS_GWS_N; i++)
-        if (arping(ICS_GWS[i]))
-            return TRUE;
-    return FALSE;
+// does the gateway at this address (dotted quad) answer ARP?
+static gboolean gw_answers_arp(const char *gw) {
+    struct in_addr a;
+    if (inet_pton(AF_INET, gw, &a) != 1)
+        return FALSE;
+    return arp_probe(&a.s_addr, 1, NULL);
+}
+
+// Is an ICS gateway answering ARP? The likely ones are asked every time; a
+// full check also asks every address NetworkManager hands out for a shared
+// link (10.42.N.1).
+static gboolean ics_gw_is_reachable(gboolean full) {
+    in_addr_t gws[2 + ICS_GW_NM_N];
+    size_t n = 0;
+    gws[n++] = htonl(ICS_GW_WINDOWS);
+    gws[n++] = htonl(ICS_GW_MACOS);
+    for (guint32 i = 0; i < (full ? ICS_GW_NM_N : 1); i++)
+        gws[n++] = htonl(ICS_GW_NM(i));
+
+    in_addr_t who = 0;
+    if (!arp_probe(gws, n, &who))
+        return FALSE;
+    char buf[INET_ADDRSTRLEN];
+    struct in_addr a = { .s_addr = who };
+    log_msg(FALSE, "ICS gateway %s answered ARP",
+            inet_ntop(AF_INET, &a, buf, sizeof(buf)) ? buf : "?");
+    return TRUE;
 }
 
 // How long a CLIENT try may take: the client profile's own DHCP timeout (set by
@@ -386,6 +495,7 @@ static gboolean periodic_check(gpointer user_data) {
 
     if (g_strcmp0(name, CLIENT_ID) == 0) {
         // CLIENT mode
+        sweep_tick = 0;   // the next SHARED probe sweeps everything again
         const gboolean ok_ip = has_non_apipa(addrs);
         const gint64   now   = now_s();
 
@@ -412,7 +522,7 @@ static gboolean periodic_check(gpointer user_data) {
         }
 
         // We have non-APIPA and a GW configured — validate that the GW actually answers ARP.
-        if (arping(gw)) {
+        if (gw_answers_arp(gw)) {
             last_gw_ok = now;
             client_fails = 0;
             client_deadline = 0;
@@ -451,7 +561,7 @@ static gboolean periodic_check(gpointer user_data) {
         gchar *joined = g_strjoinv(",", (gchar **)addrs->pdata);
         log_msg(FALSE, "SHARED: addrs=%s", joined ? joined : "(…)"); g_free(joined);
 
-        if (now_s() >= backoff_until && ics_gw_is_reachable()) {
+        if (now_s() >= backoff_until && ics_gw_is_reachable(sweep_tick++ % SWEEP_EVERY == 0)) {
             log_msg(FALSE, "SHARED: ICS GW responded; trying CLIENT");
             maybe_switch(CLIENT_ID);
         } else if (now_s() < backoff_until) {
