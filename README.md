@@ -80,6 +80,7 @@ This narrow subnet minimizes the chance of colliding with the host’s other net
 This package builds a **USB Ethernet gadget** in configfs (`rpi-usb-gadget.service`) and configures NetworkManager to manage the gadget link:
 
 * **Gadget:** two USB configurations, as `g_ether` had: RNDIS first (chosen by Windows) and CDC-ECM second (chosen by Linux and macOS).
+* **MAC addresses:** derived from the board serial, so the host sees the same adapter on every boot.
 * **Interface:** `usb0`, a bridge over the two gadget netdevs `usbrndis0` and `usbecm0`. Only one of them carries traffic at a time, depending on the host; `rpi-usb-gadget status` shows which.
 * **Profiles:**
 
