@@ -4,6 +4,7 @@ rpi-usb-gadget (1.1.0) trixie; urgency=medium
     Microsoft OS descriptors, so Windows needs no driver
   * Bridge usb0 over the RNDIS and CDC-ECM gadget netdevs
   * Add rpi-usb-gadget.service to build the gadget at boot
+  * Give the gadget stable MAC addresses, derived from the board serial
   * Switch g_ether-era installs to the composite gadget at next boot
 
  -- Tom Dewey <tom.dewey@raspberrypi.com>  Fri, 27 Nov 2026 15:03:02 +0000

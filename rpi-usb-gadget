@@ -134,6 +134,13 @@ svc_now() {
 
 first_udc() { set -- /sys/class/udc/*; [ -e "$1" ] && basename "$1"; }
 
+# Stable MAC: first octet $1, the rest hashed from $2. u_ether's random
+# ones make a host treat each boot as a new adapter.
+mac_from_hash() {
+    printf '%s' "$2" | md5sum | \
+        sed -E "s/^(..)(..)(..)(..)(..).*/$1:\\1:\\2:\\3:\\4:\\5/"
+}
+
 gadget_down() {
     g="$GADGET_DIR"
     [ -d "$g" ] || return 0
@@ -186,6 +193,16 @@ gadget_up() {
 
     printf 'usbrndis%%d\n' > "$g/functions/rndis.usb0/ifname"
     printf 'usbecm%%d\n'   > "$g/functions/ecm.usb0/ifname"
+
+    # One host address: a host sees only one function. A device address
+    # each: both netdevs share a bridge.
+    if [ -n "$serial" ]; then
+        host_addr=$(mac_from_hash 02 "$serial-host")
+        printf '%s\n' "$host_addr" > "$g/functions/rndis.usb0/host_addr"
+        printf '%s\n' "$host_addr" > "$g/functions/ecm.usb0/host_addr"
+        mac_from_hash 06 "$serial-dev-rndis" > "$g/functions/rndis.usb0/dev_addr"
+        mac_from_hash 06 "$serial-dev-ecm"   > "$g/functions/ecm.usb0/dev_addr"
+    fi
 
     # Microsoft OS descriptors: Windows binds its in-box RNDIS 6 driver
     # with no INF. The RNDIS interface class is left alone on purpose;
